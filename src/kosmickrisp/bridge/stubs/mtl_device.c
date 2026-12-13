@@ -169,6 +169,14 @@ mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void *ptr,
    return NULL;
 }
 
+mtl_texture *
+mtl_new_texture_with_iosurface(mtl_device *device,
+                               const struct kk_image_layout *layout,
+                               mtl_iosurface *iosurface, uint32_t plane)
+{
+   return NULL;
+}
+
 mtl_command_allocator *
 mtl_new_command_allocator(mtl_device *device)
 {

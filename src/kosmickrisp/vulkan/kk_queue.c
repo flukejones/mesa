@@ -10,6 +10,7 @@
 #include "kk_cmd_buffer.h"
 #include "kk_device.h"
 #include "kk_entrypoints.h"
+#include "kk_event.h"
 #include "kk_physical_device.h"
 #include "kk_sync.h"
 
@@ -214,6 +215,15 @@ kk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       }
 
       cmd_buffer->submitted = true;
+
+      /* Metal 4 signals events on the queue, so shared events change state
+       * once the whole command buffer completes */
+      util_dynarray_foreach(&cmd_buffer->shared_event_ops,
+                            struct kk_shared_event_op, op) {
+         uint64_t value = kk_event_shared_transition(op->event, op->set);
+         if (value)
+            mtl_signal_event(queue->mtl_handle, op->event->shared_event, value);
+      }
 
       if (cmd_buffer->drawable) {
          mtl_command_queue_signal_drawable(queue->mtl_handle,

@@ -20,4 +20,6 @@ struct kk_sync_timeline {
 
 extern const struct vk_sync_type kk_sync_type;
 
+mtl_shared_event *kk_sync_get_shared_event(struct vk_sync *sync);
+
 #endif

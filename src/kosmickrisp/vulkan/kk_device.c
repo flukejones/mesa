@@ -10,12 +10,15 @@
 #include "kk_buffer.h"
 #include "kk_buffer_view.h"
 #include "kk_cmd_buffer.h"
+#include "kk_device_memory.h"
 #include "kk_entrypoints.h"
+#include "kk_event.h"
 #include "kk_image.h"
 #include "kk_image_view.h"
 #include "kk_instance.h"
 #include "kk_physical_device.h"
 #include "kk_shader.h"
+#include "kk_sync.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
 #include "kosmickrisp/bridge/mtl_device.h"
@@ -25,6 +28,8 @@
 #include "kk_dispatch_cmd.h"
 #include "vk_cmd_enqueue_entrypoints.h"
 #include "vk_common_entrypoints.h"
+#include "vk_semaphore.h"
+#include "vk_util.h"
 
 #include "vulkan/wsi/wsi_common.h"
 #include "vk_pipeline_cache.h"
@@ -424,6 +429,89 @@ kk_GetDeviceProcAddr(VkDevice _device, const char *pName)
    return kk_device_get_proc_addr(device, pName);
 }
 
+static mtl_texture *
+kk_image_view_metal_texture(const struct kk_image_view *view, uint8_t plane)
+{
+   if (plane >= view->plane_count)
+      return NULL;
+
+   if (view->planes[plane].mtl_handle_sampled)
+      return view->planes[plane].mtl_handle_sampled;
+   if (view->planes[plane].mtl_handle_storage)
+      return view->planes[plane].mtl_handle_storage;
+   return view->planes[plane].mtl_handle_render;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+kk_ExportMetalObjectsEXT(VkDevice device,
+                         VkExportMetalObjectsInfoEXT *pMetalObjectsInfo)
+{
+   VK_FROM_HANDLE(kk_device, dev, device);
+
+   /* The chain is declared const, but its structs are outputs */
+   vk_foreach_struct(sType, ext, (void *)pMetalObjectsInfo->pNext) {
+      switch (sType) {
+      case VK_STRUCTURE_TYPE_EXPORT_METAL_DEVICE_INFO_EXT: {
+         VkExportMetalDeviceInfoEXT *info = ext;
+         info->mtlDevice = dev->mtl_handle;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_EXPORT_METAL_COMMAND_QUEUE_INFO_EXT: {
+         /* Queues are MTL4CommandQueue, which is not a MTLCommandQueue */
+         VkExportMetalCommandQueueInfoEXT *info = ext;
+         info->mtlCommandQueue = NULL;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_EXPORT_METAL_BUFFER_INFO_EXT: {
+         VkExportMetalBufferInfoEXT *info = ext;
+         VK_FROM_HANDLE(kk_device_memory, mem, info->memory);
+         info->mtlBuffer = mem->bo ? mem->bo->map : NULL;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_EXPORT_METAL_TEXTURE_INFO_EXT: {
+         VkExportMetalTextureInfoEXT *info = ext;
+         const uint8_t plane = kk_metal_object_plane(info->plane);
+         info->mtlTexture = NULL;
+         if (info->image != VK_NULL_HANDLE) {
+            VK_FROM_HANDLE(kk_image, image, info->image);
+            if (plane < image->plane_count)
+               info->mtlTexture = image->planes[plane].mtl_handle;
+         } else if (info->imageView != VK_NULL_HANDLE) {
+            VK_FROM_HANDLE(kk_image_view, view, info->imageView);
+            info->mtlTexture = kk_image_view_metal_texture(view, plane);
+         } else if (info->bufferView != VK_NULL_HANDLE) {
+            VK_FROM_HANDLE(kk_buffer_view, view, info->bufferView);
+            info->mtlTexture = view->mtl_texel_buffer_handle;
+         }
+         break;
+      }
+      case VK_STRUCTURE_TYPE_EXPORT_METAL_IO_SURFACE_INFO_EXT: {
+         VkExportMetalIOSurfaceInfoEXT *info = ext;
+         VK_FROM_HANDLE(kk_image, image, info->image);
+         mtl_texture *texture = image->planes[0].mtl_handle;
+         info->ioSurface = texture ? mtl_texture_get_iosurface(texture) : NULL;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_EXPORT_METAL_SHARED_EVENT_INFO_EXT: {
+         VkExportMetalSharedEventInfoEXT *info = ext;
+         info->mtlSharedEvent = NULL;
+         if (info->semaphore != VK_NULL_HANDLE) {
+            VK_FROM_HANDLE(vk_semaphore, semaphore, info->semaphore);
+            info->mtlSharedEvent = kk_sync_get_shared_event(
+               vk_semaphore_get_active_sync(semaphore));
+         } else if (info->event != VK_NULL_HANDLE) {
+            VK_FROM_HANDLE(kk_event, event, info->event);
+            info->mtlSharedEvent = event->shared_event;
+         }
+         break;
+      }
+      default:
+         vk_debug_ignored_stype(sType);
+         break;
+      }
+   }
+}
+
 void
 kk_device_add_heap_to_residency_set(struct kk_device *dev, mtl_heap *heap)
 {
@@ -454,6 +542,24 @@ kk_device_remove_buffer_from_residency_set(struct kk_device *dev,
 {
    simple_mtx_lock(&dev->residency_set.mutex);
    mtl_residency_set_remove_allocation(dev->residency_set.handle, buffer);
+   simple_mtx_unlock(&dev->residency_set.mutex);
+}
+
+void
+kk_device_add_texture_to_residency_set(struct kk_device *dev,
+                                       mtl_texture *texture)
+{
+   simple_mtx_lock(&dev->residency_set.mutex);
+   mtl_residency_set_add_allocation(dev->residency_set.handle, texture);
+   simple_mtx_unlock(&dev->residency_set.mutex);
+}
+
+void
+kk_device_remove_texture_from_residency_set(struct kk_device *dev,
+                                            mtl_texture *texture)
+{
+   simple_mtx_lock(&dev->residency_set.mutex);
+   mtl_residency_set_remove_allocation(dev->residency_set.handle, texture);
    simple_mtx_unlock(&dev->residency_set.mutex);
 }
 

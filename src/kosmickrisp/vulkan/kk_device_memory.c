@@ -22,13 +22,21 @@
 #include <inttypes.h>
 #include <sys/mman.h>
 
-/* Supports mtlheap only */
 const VkExternalMemoryProperties kk_mtlheap_mem_props = {
    .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
                              VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
    .exportFromImportedHandleTypes =
       VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT,
    .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT,
+};
+
+/* A texture is already bound to its storage, so it can only back the image
+ * it was dedicated to. */
+const VkExternalMemoryProperties kk_mtltexture_mem_props = {
+   .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT |
+                             VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+   .exportFromImportedHandleTypes = 0,
+   .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT,
 };
 
 const VkExternalMemoryProperties kk_host_mem_props = {
@@ -49,10 +57,11 @@ kk_GetMemoryMetalHandlePropertiesEXT(
    VK_FROM_HANDLE(kk_device, dev, device);
    struct kk_physical_device *pdev = kk_device_physical(dev);
 
-   /* We only support heaps since that's the backing for all our memory and
-    * simplifies implementation */
+   /* Heaps back all our memory, which simplifies implementation. Textures are
+    * only imported, for a dedicated image. */
    switch (handleType) {
    case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT:
+   case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT:
       break;
    default:
       return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
@@ -97,6 +106,8 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       pAllocateInfo->pNext, IMPORT_MEMORY_METAL_HANDLE_INFO_EXT);
    const VkImportMemoryHostPointerInfoEXT *host_info = vk_find_struct_const(
       pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
+   const VkImportMetalBufferInfoEXT *buffer_info =
+      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_METAL_BUFFER_INFO_EXT);
 
    uint64_t alignment = 4096;
    os_get_page_size(&alignment);
@@ -111,8 +122,21 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 
    bool import_metal = metal_info && metal_info->handleType;
    bool import_host = host_info && host_info->handleType;
+   bool import_buffer = buffer_info && buffer_info->mtlBuffer;
 
-   if (import_metal || import_host) {
+   if (import_metal && metal_info->handleType ==
+                          VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT) {
+      /* From the Vulkan spec of VkMemoryAllocateInfo:
+       *
+       *    "If the parameters define an import operation and the external
+       *    handle type is VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT,
+       *    allocationSize is ignored. The implementation must query the size
+       *    of these allocations from the OS."
+       */
+      mem->texture = mtl_retain(metal_info->handle);
+      mem->vk.size = mtl_texture_get_allocated_size(mem->texture);
+      kk_device_add_texture_to_residency_set(dev, mem->texture);
+   } else if (import_metal || import_host || import_buffer) {
       mem->bo = CALLOC_STRUCT(kk_bo);
       if (!mem->bo) {
          result = vk_errorf(&dev->vk.base, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
@@ -130,6 +154,13 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
             mtl_new_buffer_with_length(mem->bo->mtl_handle, mem->vk.size, 0u);
          mem->bo->size_B = mtl_heap_get_size(mem->bo->mtl_handle);
          kk_device_add_heap_to_residency_set(dev, mem->bo->mtl_handle);
+      } else if (import_buffer) {
+         /* Like host pointer imports, there is no heap to place textures in.
+          * The imported memory will only be usable for buffers and linear
+          * images */
+         mem->bo->map = mtl_retain(buffer_info->mtlBuffer);
+         mem->bo->size_B = mtl_buffer_get_length(mem->bo->map);
+         kk_device_add_buffer_to_residency_set(dev, mem->bo->map);
       } else if (import_host) {
          /* We can't create a heap from a host pointer. The imported memory will
           * only be usable for buffers */
@@ -171,7 +202,12 @@ kk_FreeMemory(VkDevice device, VkDeviceMemory _mem,
    if (mem->map)
       kk_bo_unmap(dev, mem->bo, mem->map, false);
 
-   kk_destroy_bo(dev, mem->bo);
+   if (mem->texture) {
+      kk_device_remove_texture_from_residency_set(dev, mem->texture);
+      mtl_release(mem->texture);
+   } else {
+      kk_destroy_bo(dev, mem->bo);
+   }
 
    vk_device_memory_destroy(&dev->vk, pAllocator, &mem->vk);
 }
@@ -187,6 +223,12 @@ kk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
    if (mem == NULL) {
       *ppData = NULL;
       return VK_SUCCESS;
+   }
+
+   /* Imported textures and private MTLBuffers have no CPU mapping */
+   if (mem->bo == NULL || mem->bo->cpu == NULL) {
+      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
+                       "Imported Metal memory has no CPU mapping.");
    }
 
    const VkDeviceSize offset = pMemoryMapInfo->offset;
@@ -281,7 +323,7 @@ kk_GetDeviceMemoryCommitment(VkDevice device, VkDeviceMemory _mem,
 {
    VK_FROM_HANDLE(kk_device_memory, mem, _mem);
 
-   *pCommittedMemoryInBytes = mem->bo->size_B;
+   *pCommittedMemoryInBytes = mem->bo ? mem->bo->size_B : mem->vk.size;
 }
 
 #ifdef VK_USE_PLATFORM_METAL_EXT
@@ -296,8 +338,9 @@ kk_GetMemoryMetalHandleEXT(
           VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT);
    VK_FROM_HANDLE(kk_device_memory, mem, pGetMetalHandleInfo->memory);
 
-   /* In some cases, such as host pointer imports, we don't have a MTLHeap */
-   if (!mem->bo->mtl_handle)
+   /* In some cases, such as host pointer or texture imports, we don't have a
+    * MTLHeap */
+   if (!mem->bo || !mem->bo->mtl_handle)
       return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
 
    /* From the Vulkan spec of vkGetMemoryMetalHandleEXT:
@@ -316,7 +359,7 @@ kk_GetDeviceMemoryOpaqueCaptureAddress(
 {
    VK_FROM_HANDLE(kk_device_memory, mem, pInfo->memory);
 
-   return mem->bo->gpu;
+   return mem->bo ? mem->bo->gpu : 0u;
 }
 
 void

@@ -126,6 +126,22 @@ vk_device_memory_create(struct vk_device *device,
 #endif
       }
 
+      case VK_STRUCTURE_TYPE_IMPORT_MEMORY_METAL_HANDLE_INFO_EXT: {
+#ifdef VK_USE_PLATFORM_METAL_EXT
+         const VkImportMemoryMetalHandleInfoEXT *metal_info = ext;
+         if (metal_info->handleType) {
+            assert(metal_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT ||
+                   metal_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT ||
+                   metal_info->handleType == VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT);
+            assert(mem->import_handle_type == 0);
+            mem->import_handle_type = metal_info->handleType;
+         }
+         break;
+#else
+         UNREACHABLE("Metal platform support disabled");
+#endif
+      }
+
       case VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO: {
          const VkMemoryAllocateFlagsInfo *flags_info = ext;
          mem->alloc_flags = flags_info->flags;
