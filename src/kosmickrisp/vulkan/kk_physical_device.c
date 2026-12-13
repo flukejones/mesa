@@ -951,14 +951,25 @@ kk_get_device_properties(
           vk_shaderModuleIdentifierAlgorithmUUID,
           sizeof(properties->shaderModuleIdentifierAlgorithmUUID));
 
+   const uint64_t registry_id =
+      mtl_device_get_registry_id(pdev->mtl_dev_handle);
    const struct {
       uint64_t registry_id;
       uint64_t pad;
    } dev_uuid = {
-      .registry_id = mtl_device_get_registry_id(pdev->mtl_dev_handle),
+      .registry_id = registry_id,
    };
    STATIC_ASSERT(sizeof(dev_uuid) == VK_UUID_SIZE);
    memcpy(properties->deviceUUID, &dev_uuid, VK_UUID_SIZE);
+
+   /* The registry ID is unique to the device while the system runs. Store it
+    * big-endian, as MoltenVK does, so both drivers report the same LUID. */
+   STATIC_ASSERT(sizeof(registry_id) == VK_LUID_SIZE);
+   for (unsigned i = 0; i < VK_LUID_SIZE; i++)
+      properties->deviceLUID[i] = registry_id >> (56 - 8 * i);
+   properties->deviceNodeMask = 1;
+   properties->deviceLUIDValid = true;
+
    STATIC_ASSERT(sizeof(instance->driver_build_sha) >= VK_UUID_SIZE);
    memcpy(properties->driverUUID, instance->driver_build_sha, VK_UUID_SIZE);
 
