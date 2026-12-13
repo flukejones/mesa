@@ -449,6 +449,20 @@ kk_GetPhysicalDeviceImageFormatProperties2(
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLHEAP_BIT_EXT:
          ext_mem_props = &kk_mtlheap_mem_props;
          break;
+      case VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT:
+         /* The texture becomes the image's single plane. Nothing else can
+          * alias its storage, and its storage mode may forbid CPU access. */
+         if (pImageFormatInfo->type != VK_IMAGE_TYPE_2D ||
+             pImageFormatInfo->tiling != VK_IMAGE_TILING_OPTIMAL ||
+             ycbcr_info != NULL ||
+             (pImageFormatInfo->flags &
+              VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) ||
+             (all_usage & VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) {
+            return vk_errorf(pdev, VK_ERROR_FORMAT_NOT_SUPPORTED,
+                             "unsupported MTLTexture import image");
+         }
+         ext_mem_props = &kk_mtltexture_mem_props;
+         break;
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT:
       case VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_MAPPED_FOREIGN_MEMORY_BIT_EXT: {
          if (pImageFormatInfo->tiling != VK_IMAGE_TILING_LINEAR) {
@@ -750,10 +764,12 @@ kk_get_image_memory_requirements(struct kk_device *dev, struct kk_image *image,
       switch (sType) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
          VkMemoryDedicatedRequirements *dedicated = ext;
-         dedicated->prefersDedicatedAllocation =
-            image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
-         dedicated->requiresDedicatedAllocation =
-            image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+         const bool requires_dedicated =
+            image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT ||
+            (image->vk.external_handle_types &
+             VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT);
+         dedicated->prefersDedicatedAllocation = requires_dedicated;
+         dedicated->requiresDedicatedAllocation = requires_dedicated;
          break;
       }
       default:
@@ -885,6 +901,9 @@ kk_image_plane_create_texture(struct kk_image_plane *plane,
 {
    uint64_t mem_offset_B = plane->mem_offset_B + offset_B;
 
+   /* An imported texture has no heap to place another texture in */
+   assert(plane->mem->bo != NULL);
+
    /* Linear textures in Metal need to be allocated through a buffer... */
    if (plane->layout.linear)
       return mtl_new_texture_with_descriptor_linear(plane->mem->bo->map, layout,
@@ -899,6 +918,16 @@ kk_image_plane_bind(struct kk_device *dev, struct kk_image *image,
                     struct kk_image_plane *plane, struct kk_device_memory *mem,
                     uint64_t *offset_B)
 {
+   if (mem->texture) {
+      /* Texture imports are dedicated to a single-plane 2D image */
+      assert(image->plane_count == 1 && *offset_B == 0u);
+      plane->mem = mem;
+      plane->mem_offset_B = 0u;
+      plane->mtl_handle = mtl_retain(mem->texture);
+      plane->addr = mtl_texture_get_gpu_resource_id(mem->texture);
+      return VK_SUCCESS;
+   }
+
    uint64_t plane_size_B, plane_align_B;
    kk_image_plane_size_align_B(dev, image, plane, &plane_size_B,
                                &plane_align_B);

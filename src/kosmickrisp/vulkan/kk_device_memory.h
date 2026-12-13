@@ -18,7 +18,9 @@
 
 struct kk_device_memory {
    struct vk_device_memory vk;
+   /* NULL when the memory is an imported MTLTexture */
    struct kk_bo *bo;
+   mtl_texture *texture;
    void *map;
 };
 
@@ -26,6 +28,7 @@ VK_DEFINE_NONDISP_HANDLE_CASTS(kk_device_memory, vk.base, VkDeviceMemory,
                                VK_OBJECT_TYPE_DEVICE_MEMORY)
 
 extern const VkExternalMemoryProperties kk_mtlheap_mem_props;
+extern const VkExternalMemoryProperties kk_mtltexture_mem_props;
 extern const VkExternalMemoryProperties kk_host_mem_props;
 
 void kk_device_memory_set_label(struct kk_device_memory *dev_mem,
