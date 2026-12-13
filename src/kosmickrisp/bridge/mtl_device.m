@@ -359,6 +359,23 @@ mtl_new_buffer_with_bytes_no_copy(mtl_device *device, void* ptr,
    }
 }
 
+mtl_texture *
+mtl_new_texture_with_iosurface(mtl_device *device,
+                               const struct kk_image_layout *layout,
+                               mtl_iosurface *iosurface, uint32_t plane)
+{
+   @autoreleasepool {
+      id<MTLDevice> dev = (id<MTLDevice>)device;
+      MTLTextureDescriptor *descriptor = [mtl_new_texture_descriptor(layout) autorelease];
+      descriptor.resourceOptions = KK_MTL_RESOURCE_OPTIONS;
+      /* The IOSurface defines the memory layout */
+      descriptor.allowGPUOptimizedContents = NO;
+      return [dev newTextureWithDescriptor:descriptor
+                                 iosurface:(IOSurfaceRef)iosurface
+                                     plane:plane];
+   }
+}
+
 mtl_command_allocator *
 mtl_new_command_allocator(mtl_device *device)
 {

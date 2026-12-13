@@ -661,7 +661,125 @@ kk_image_finish(struct kk_device *dev, struct kk_image *image,
                             pAllocator);
    }
 
+   if (image->iosurface)
+      mtl_release(image->iosurface);
+
    vk_image_finish(&image->vk);
+}
+
+static VkResult
+kk_image_init_iosurface(struct kk_device *dev, struct kk_image *image,
+                        mtl_iosurface *iosurface)
+{
+   /* IOSurface textures are single level, single layer 2D textures */
+   if (image->vk.image_type != VK_IMAGE_TYPE_2D || image->vk.mip_levels != 1 ||
+       image->vk.array_layers != 1 || image->vk.samples != 1) {
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "IOSurface images must be 2D with one level, layer "
+                       "and sample");
+   }
+
+   if (iosurface) {
+      image->iosurface = mtl_retain(iosurface);
+   } else {
+      struct mtl_iosurface_plane planes[ARRAY_SIZE(image->planes)];
+      for (uint8_t p = 0; p < image->plane_count; p++) {
+         const struct kk_image_layout *layout = &image->planes[p].layout;
+         const enum pipe_format format = layout->format.pipe;
+         planes[p] = (struct mtl_iosurface_plane){
+            .width_px = layout->width_px,
+            .height_px = layout->height_px,
+            .bytes_per_element = util_format_get_blocksize(format),
+            .element_width_px = util_format_get_blockwidth(format),
+            .element_height_px = util_format_get_blockheight(format),
+         };
+      }
+      image->iosurface = mtl_new_iosurface(planes, image->plane_count);
+      if (image->iosurface == NULL)
+         return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                          "Failed to create IOSurface");
+   }
+
+   for (uint8_t p = 0; p < image->plane_count; p++) {
+      struct kk_image_plane *plane = &image->planes[p];
+      plane->mtl_handle = mtl_new_texture_with_iosurface(
+         dev->mtl_handle, &plane->layout, image->iosurface, p);
+      if (plane->mtl_handle == NULL)
+         return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                          "Failed to create a texture from the IOSurface");
+      plane->addr = mtl_texture_get_gpu_resource_id(plane->mtl_handle);
+   }
+
+   return VK_SUCCESS;
+}
+
+/* VK_EXT_metal_objects lets the application provide the Metal textures backing
+ * the image, or ask for an IOSurface to back it. */
+static VkResult
+kk_image_init_metal_objects(struct kk_device *dev, struct kk_image *image,
+                            const VkImageCreateInfo *pCreateInfo)
+{
+   const VkImportMetalIOSurfaceInfoEXT *iosurface_info = NULL;
+   bool export_iosurface = false;
+   bool import_textures = false;
+
+   vk_foreach_struct_const(sType, ext, pCreateInfo->pNext) {
+      switch (sType) {
+      case VK_STRUCTURE_TYPE_IMPORT_METAL_TEXTURE_INFO_EXT: {
+         const VkImportMetalTextureInfoEXT *info = ext;
+         const uint8_t p = kk_metal_object_plane(info->plane);
+         assert(p < image->plane_count);
+         struct kk_image_plane *plane = &image->planes[p];
+         if (plane->mtl_handle)
+            mtl_release(plane->mtl_handle);
+         plane->mtl_handle = mtl_retain(info->mtlTexture);
+         plane->addr = mtl_texture_get_gpu_resource_id(plane->mtl_handle);
+         import_textures = true;
+         break;
+      }
+      case VK_STRUCTURE_TYPE_IMPORT_METAL_IO_SURFACE_INFO_EXT:
+         iosurface_info = ext;
+         break;
+      case VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT: {
+         const VkExportMetalObjectCreateInfoEXT *info = ext;
+         if (info->exportObjectType ==
+             VK_EXPORT_METAL_OBJECT_TYPE_METAL_IOSURFACE_BIT_EXT)
+            export_iosurface = true;
+         break;
+      }
+      default:
+         break;
+      }
+   }
+
+   if (!import_textures && !iosurface_info && !export_iosurface)
+      return VK_SUCCESS;
+
+   image->external_planes = true;
+
+   /* Views that alias a subresource, or 2D views of a 3D image, need a texture
+    * placed in a heap, which a Metal provided texture does not have. */
+   if ((image->vk.create_flags &
+        VK_IMAGE_CREATE_BLOCK_TEXEL_VIEW_COMPATIBLE_BIT) ||
+       (image->vk.image_type == VK_IMAGE_TYPE_3D &&
+        (image->vk.create_flags &
+         (VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT |
+          VK_IMAGE_CREATE_2D_VIEW_COMPATIBLE_BIT_EXT)))) {
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "Metal backed images cannot alias subresources");
+   }
+
+   if (import_textures) {
+      for (uint8_t p = 0; p < image->plane_count; p++) {
+         if (image->planes[p].mtl_handle == NULL)
+            return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                             "Missing MTLTexture for plane %u", p);
+      }
+      return VK_SUCCESS;
+   }
+
+   return kk_image_init_iosurface(
+      dev, image, iosurface_info ? iosurface_info->ioSurface : NULL);
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL
@@ -684,6 +802,13 @@ kk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
 
    result = kk_image_init(dev, image, pCreateInfo);
    if (result != VK_SUCCESS) {
+      vk_free2(&dev->vk.alloc, pAllocator, image);
+      return result;
+   }
+
+   result = kk_image_init_metal_objects(dev, image, pCreateInfo);
+   if (result != VK_SUCCESS) {
+      kk_image_finish(dev, image, pAllocator);
       vk_free2(&dev->vk.alloc, pAllocator, image);
       return result;
    }
@@ -901,8 +1026,8 @@ kk_image_plane_create_texture(struct kk_image_plane *plane,
 {
    uint64_t mem_offset_B = plane->mem_offset_B + offset_B;
 
-   /* An imported texture has no heap to place another texture in */
-   assert(plane->mem->bo != NULL);
+   /* Metal provided textures have no heap to place another texture in */
+   assert(plane->mem != NULL && plane->mem->bo != NULL);
 
    /* Linear textures in Metal need to be allocated through a buffer... */
    if (plane->layout.linear)
@@ -933,7 +1058,11 @@ kk_image_plane_bind(struct kk_device *dev, struct kk_image *image,
                                &plane_align_B);
    *offset_B = align64(*offset_B, plane_align_B);
 
-   assert(plane->layout.linear || mem->bo->mtl_handle);
+   /* Host pointer and MTLBuffer imports have no heap to place a texture in */
+   if (!plane->layout.linear && !mem->bo->mtl_handle) {
+      return vk_errorf(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY,
+                       "Optimal images need memory backed by a MTLHeap");
+   }
 
    plane->mem = mem;
    plane->mem_offset_B = *offset_B;
@@ -1007,6 +1136,9 @@ kk_bind_image_memory(struct kk_device *dev, const VkBindImageMemoryInfo *info)
       return VK_SUCCESS;
    }
 #endif
+
+   if (image->external_planes)
+      return VK_SUCCESS;
 
    uint64_t offset_B = info->memoryOffset;
    if (image->disjoint) {

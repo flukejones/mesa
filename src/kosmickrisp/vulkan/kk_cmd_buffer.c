@@ -56,6 +56,7 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
    }
    util_dynarray_clear(&cmd->large_bos);
    util_dynarray_clear(&cmd->post_render_writes);
+   util_dynarray_clear(&cmd->shared_event_ops);
    util_dynarray_clear(&cmd->ts_resolves);
    util_dynarray_clear(&cmd->ts_stage_map);
 }
@@ -127,6 +128,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
    kk_cmd_release_resources(dev, cmd);
    util_dynarray_fini(&cmd->large_bos);
    util_dynarray_fini(&cmd->post_render_writes);
+   util_dynarray_fini(&cmd->shared_event_ops);
    util_dynarray_fini(&cmd->ts_resolves);
    util_dynarray_fini(&cmd->ts_stage_map);
 
@@ -161,6 +163,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->ts_resolves = UTIL_DYNARRAY_INIT;
    cmd->ts_stage_map = UTIL_DYNARRAY_INIT;
    cmd->post_render_writes = UTIL_DYNARRAY_INIT;
+   cmd->shared_event_ops = UTIL_DYNARRAY_INIT;
 
    {
       mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();

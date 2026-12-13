@@ -250,6 +250,9 @@ struct kk_cmd_buffer {
    struct util_dynarray ts_stage_map;
    /* Deferred writes due to being mid render encoder */
    struct util_dynarray post_render_writes;
+   /* Shared event sets and resets to signal after submission (struct
+    * kk_shared_event_op) */
+   struct util_dynarray shared_event_ops;
 
    void *drawable;
    mtl_argument_table *argument_table;

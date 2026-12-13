@@ -7,6 +7,7 @@
 
 #include "kk_event.h"
 
+#include "kosmickrisp/bridge/mtl_bridge.h"
 #include "kosmickrisp/bridge/mtl_encoder.h"
 #include "kosmickrisp/bridge/vk_to_mtl_map.h"
 #include "kk_bo.h"
@@ -14,9 +15,40 @@
 #include "kk_device.h"
 #include "kk_entrypoints.h"
 
+#include "vk_util.h"
+
 #define KK_EVENT_MEM_SIZE sizeof(VkResult)
 
 static_assert(sizeof(uint32_t) == KK_EVENT_MEM_SIZE, "Events are 32 bits");
+
+/* Returns the next value that moves the shared event to the requested state,
+ * or 0 if the latest set or scheduled state already matches. Values only grow
+ * so that queue signals scheduled earlier never undo later ones. */
+uint64_t
+kk_event_shared_transition(struct kk_event *event, bool set)
+{
+   simple_mtx_lock(&event->shared_mutex);
+   uint64_t value =
+      MAX2(event->shared_value,
+           mtl_shared_event_get_signaled_value(event->shared_event));
+   uint64_t next = 0u;
+   if ((value & 1u) != set) {
+      next = value + 1u;
+      value = next;
+   }
+   event->shared_value = value;
+   simple_mtx_unlock(&event->shared_mutex);
+
+   return next;
+}
+
+static void
+kk_event_shared_signal(struct kk_event *event, bool set)
+{
+   uint64_t value = kk_event_shared_transition(event, set);
+   if (value)
+      mtl_shared_event_set_signaled_value(event->shared_event, value);
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL
 kk_CreateEvent(VkDevice device, const VkEventCreateInfo *pCreateInfo,
@@ -43,6 +75,36 @@ kk_CreateEvent(VkDevice device, const VkEventCreateInfo *pCreateInfo,
    event->addr = event->bo->gpu;
    *event->status = VK_EVENT_RESET;
 
+   vk_foreach_struct_const(sType, ext, pCreateInfo->pNext) {
+      switch (sType) {
+      case VK_STRUCTURE_TYPE_IMPORT_METAL_SHARED_EVENT_INFO_EXT: {
+         const VkImportMetalSharedEventInfoEXT *info = ext;
+         if (info->mtlSharedEvent) {
+            if (event->shared_event)
+               mtl_release(event->shared_event);
+            event->shared_event = mtl_retain(info->mtlSharedEvent);
+         }
+         break;
+      }
+      case VK_STRUCTURE_TYPE_EXPORT_METAL_OBJECT_CREATE_INFO_EXT: {
+         const VkExportMetalObjectCreateInfoEXT *info = ext;
+         if (info->exportObjectType ==
+                VK_EXPORT_METAL_OBJECT_TYPE_METAL_SHARED_EVENT_BIT_EXT &&
+             event->shared_event == NULL)
+            event->shared_event = mtl_new_shared_event(dev->mtl_handle);
+         break;
+      }
+      default:
+         break;
+      }
+   }
+
+   if (event->shared_event) {
+      simple_mtx_init(&event->shared_mutex, mtx_plain);
+      event->shared_value =
+         mtl_shared_event_get_signaled_value(event->shared_event);
+   }
+
    *pEvent = kk_event_to_handle(event);
 
    return result;
@@ -58,6 +120,11 @@ kk_DestroyEvent(VkDevice device, VkEvent _event,
    if (!event)
       return;
 
+   if (event->shared_event) {
+      mtl_release(event->shared_event);
+      simple_mtx_destroy(&event->shared_mutex);
+   }
+
    kk_destroy_bo(dev, event->bo);
 
    vk_object_free(&dev->vk, pAllocator, event);
@@ -68,6 +135,12 @@ kk_GetEventStatus(VkDevice device, VkEvent _event)
 {
    VK_FROM_HANDLE(kk_event, event, _event);
 
+   if (event->shared_event) {
+      return (mtl_shared_event_get_signaled_value(event->shared_event) & 1u)
+                ? VK_EVENT_SET
+                : VK_EVENT_RESET;
+   }
+
    return *event->status;
 }
 
@@ -76,7 +149,10 @@ kk_SetEvent(VkDevice device, VkEvent _event)
 {
    VK_FROM_HANDLE(kk_event, event, _event);
 
-   *event->status = VK_EVENT_SET;
+   if (event->shared_event)
+      kk_event_shared_signal(event, true);
+   else
+      *event->status = VK_EVENT_SET;
 
    return VK_SUCCESS;
 }
@@ -86,7 +162,10 @@ kk_ResetEvent(VkDevice device, VkEvent _event)
 {
    VK_FROM_HANDLE(kk_event, event, _event);
 
-   *event->status = VK_EVENT_RESET;
+   if (event->shared_event)
+      kk_event_shared_signal(event, false);
+   else
+      *event->status = VK_EVENT_RESET;
 
    return VK_SUCCESS;
 }
@@ -116,6 +195,11 @@ kk_CmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    kk_cmd_barrier(cmd, after_stages, before_stages);
 
    libkk_write_u32(cmd, kk_grid_1d(1), true, event->addr, VK_EVENT_SET);
+
+   if (event->shared_event) {
+      util_dynarray_append(&cmd->shared_event_ops,
+                           ((struct kk_shared_event_op){event, true}));
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -132,6 +216,11 @@ kk_CmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent _event,
    kk_cmd_barrier(cmd, stages, MTL_STAGE_DISPATCH);
 
    libkk_write_u32(cmd, kk_grid_1d(1), true, event->addr, VK_EVENT_RESET);
+
+   if (event->shared_event) {
+      util_dynarray_append(&cmd->shared_event_ops,
+                           ((struct kk_shared_event_op){event, false}));
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL

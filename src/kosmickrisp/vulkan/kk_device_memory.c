@@ -106,6 +106,8 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       pAllocateInfo->pNext, IMPORT_MEMORY_METAL_HANDLE_INFO_EXT);
    const VkImportMemoryHostPointerInfoEXT *host_info = vk_find_struct_const(
       pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
+   const VkImportMetalBufferInfoEXT *buffer_info =
+      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_METAL_BUFFER_INFO_EXT);
 
    uint64_t alignment = 4096;
    os_get_page_size(&alignment);
@@ -120,6 +122,7 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
 
    bool import_metal = metal_info && metal_info->handleType;
    bool import_host = host_info && host_info->handleType;
+   bool import_buffer = buffer_info && buffer_info->mtlBuffer;
 
    if (import_metal && metal_info->handleType ==
                           VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLTEXTURE_BIT_EXT) {
@@ -133,7 +136,7 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
       mem->texture = mtl_retain(metal_info->handle);
       mem->vk.size = mtl_texture_get_allocated_size(mem->texture);
       kk_device_add_texture_to_residency_set(dev, mem->texture);
-   } else if (import_metal || import_host) {
+   } else if (import_metal || import_host || import_buffer) {
       mem->bo = CALLOC_STRUCT(kk_bo);
       if (!mem->bo) {
          result = vk_errorf(&dev->vk.base, VK_ERROR_OUT_OF_DEVICE_MEMORY, "%m");
@@ -151,6 +154,13 @@ kk_AllocateMemory(VkDevice device, const VkMemoryAllocateInfo *pAllocateInfo,
             mtl_new_buffer_with_length(mem->bo->mtl_handle, mem->vk.size, 0u);
          mem->bo->size_B = mtl_heap_get_size(mem->bo->mtl_handle);
          kk_device_add_heap_to_residency_set(dev, mem->bo->mtl_handle);
+      } else if (import_buffer) {
+         /* Like host pointer imports, there is no heap to place textures in.
+          * The imported memory will only be usable for buffers and linear
+          * images */
+         mem->bo->map = mtl_retain(buffer_info->mtlBuffer);
+         mem->bo->size_B = mtl_buffer_get_length(mem->bo->map);
+         kk_device_add_buffer_to_residency_set(dev, mem->bo->map);
       } else if (import_host) {
          /* We can't create a heap from a host pointer. The imported memory will
           * only be usable for buffers */
@@ -215,9 +225,10 @@ kk_MapMemory2KHR(VkDevice device, const VkMemoryMapInfoKHR *pMemoryMapInfo,
       return VK_SUCCESS;
    }
 
-   if (mem->texture) {
+   /* Imported textures and private MTLBuffers have no CPU mapping */
+   if (mem->bo == NULL || mem->bo->cpu == NULL) {
       return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED,
-                       "Imported MTLTexture memory has no CPU mapping.");
+                       "Imported Metal memory has no CPU mapping.");
    }
 
    const VkDeviceSize offset = pMemoryMapInfo->offset;

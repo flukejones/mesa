@@ -7,8 +7,14 @@
 #include "kk_sync.h"
 
 #include "kk_device.h"
+#include "kk_entrypoints.h"
 
 #include "kosmickrisp/bridge/mtl_bridge.h"
+
+#include "vk_common_entrypoints.h"
+#include "vk_semaphore.h"
+#include "vk_sync_binary.h"
+#include "vk_util.h"
 
 static VkResult
 kk_timeline_init(struct vk_device *device, struct vk_sync *sync,
@@ -104,3 +110,71 @@ const struct vk_sync_type kk_sync_type = {
    .export_win32_handle = NULL,
    .set_win32_export_params = NULL,
 };
+
+/* Binary semaphores are emulated on top of a timeline. Returns NULL for other
+ * payloads, such as a temporary import. */
+static struct kk_sync_timeline *
+kk_sync_get_timeline(struct vk_sync *sync)
+{
+   struct vk_sync_binary *binary = vk_sync_as_binary(sync);
+   if (binary)
+      sync = &binary->timeline;
+
+   if (sync->type != &kk_sync_type)
+      return NULL;
+
+   return container_of(sync, struct kk_sync_timeline, base);
+}
+
+mtl_shared_event *
+kk_sync_get_shared_event(struct vk_sync *sync)
+{
+   struct kk_sync_timeline *timeline = kk_sync_get_timeline(sync);
+   return timeline ? timeline->mtl_handle : NULL;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+kk_CreateSemaphore(VkDevice device, const VkSemaphoreCreateInfo *pCreateInfo,
+                   const VkAllocationCallbacks *pAllocator,
+                   VkSemaphore *pSemaphore)
+{
+   VkResult result =
+      vk_common_CreateSemaphore(device, pCreateInfo, pAllocator, pSemaphore);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const VkImportMetalSharedEventInfoEXT *import_info = vk_find_struct_const(
+      pCreateInfo->pNext, IMPORT_METAL_SHARED_EVENT_INFO_EXT);
+   if (import_info == NULL || import_info->mtlSharedEvent == NULL)
+      return VK_SUCCESS;
+
+   VK_FROM_HANDLE(vk_semaphore, semaphore, *pSemaphore);
+   struct kk_sync_timeline *timeline =
+      kk_sync_get_timeline(&semaphore->permanent);
+   mtl_release(timeline->mtl_handle);
+   timeline->mtl_handle = mtl_retain(import_info->mtlSharedEvent);
+
+   /* From the Vulkan spec of VkImportMetalSharedEventInfoEXT:
+    *
+    *    "If the pNext chain of the VkSemaphoreCreateInfo structure includes
+    *    both VkImportMetalSharedEventInfoEXT and VkSemaphoreTypeCreateInfo,
+    *    the signaledValue property of the imported id<MTLSharedEvent> object
+    *    will be set to VkSemaphoreTypeCreateInfo::initialValue."
+    */
+   const VkSemaphoreTypeCreateInfo *type_info =
+      vk_find_struct_const(pCreateInfo->pNext, SEMAPHORE_TYPE_CREATE_INFO);
+   if (type_info) {
+      mtl_shared_event_set_signaled_value(timeline->mtl_handle,
+                                          type_info->initialValue);
+   }
+
+   /* A binary semaphore is signaled once its timeline reaches next_point, and
+    * starts unsignaled */
+   struct vk_sync_binary *binary = vk_sync_as_binary(&semaphore->permanent);
+   if (binary) {
+      binary->next_point =
+         mtl_shared_event_get_signaled_value(timeline->mtl_handle) + 1u;
+   }
+
+   return VK_SUCCESS;
+}

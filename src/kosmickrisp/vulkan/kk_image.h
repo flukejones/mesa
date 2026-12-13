@@ -53,6 +53,11 @@ struct kk_image {
    /* Forces alpha value to be one when creating views. Needed for WSI */
    bool wsi_opaque_alpha;
 
+   /* Planes were given Metal textures at creation, so binding memory does not
+    * replace them (VK_EXT_metal_objects) */
+   bool external_planes;
+   mtl_iosurface *iosurface;
+
    uint8_t plane_count;
    struct kk_image_plane planes[3];
 };
@@ -107,6 +112,20 @@ kk_image_aspects_to_plane(ASSERTED const struct kk_image *image,
           util_bitcount(aspectMask) == 1);
 
    switch (aspectMask) {
+   case VK_IMAGE_ASPECT_PLANE_1_BIT:
+      return 1;
+   case VK_IMAGE_ASPECT_PLANE_2_BIT:
+      return 2;
+   default:
+      return 0;
+   }
+}
+
+/* Plane index named by a VK_EXT_metal_objects plane aspect */
+static inline uint8_t
+kk_metal_object_plane(VkImageAspectFlagBits plane)
+{
+   switch (plane) {
    case VK_IMAGE_ASPECT_PLANE_1_BIT:
       return 1;
    case VK_IMAGE_ASPECT_PLANE_2_BIT:

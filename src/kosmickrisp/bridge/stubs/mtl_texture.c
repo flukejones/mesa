@@ -25,6 +25,12 @@ mtl_texture_get_allocated_size(mtl_texture *texture)
    return 0u;
 }
 
+mtl_iosurface *
+mtl_texture_get_iosurface(mtl_texture *texture)
+{
+   return NULL;
+}
+
 /* Texture view creation */
 mtl_texture *
 mtl_new_texture_view_with(mtl_texture *texture,
